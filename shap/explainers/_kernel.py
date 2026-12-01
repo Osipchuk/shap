@@ -4,6 +4,8 @@ import itertools
 import logging
 import time
 import warnings
+from collections.abc import Callable
+from functools import wraps
 from typing import Any, Literal
 
 import narwhals as nw
@@ -24,6 +26,8 @@ from ..utils import safe_isinstance
 from ..utils._exceptions import DimensionError
 from ..utils._legacy import (
     DenseData,
+    DenseDataWithIndex,
+    InstanceWithIndex,
     SparseData,
     convert_to_data,
     convert_to_instance,
@@ -37,6 +41,19 @@ from ..utils._legacy import (
 from ._explainer import Explainer
 
 log = logging.getLogger("shap")
+
+
+def _skip_narwhals_for_arrays(method: Any) -> Callable[..., Any]:
+    """Skip the narwhalify wrapper when the sampler passes an already normalized row."""
+    array_method = method.__wrapped__
+
+    @wraps(method)
+    def wrapper(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(x, np.ndarray) or scipy.sparse.issparse(x):
+            return array_method(self, x, *args, **kwargs)
+        return method(self, x, *args, **kwargs)
+
+    return wrapper
 
 
 class KernelExplainer(Explainer):
@@ -54,7 +71,7 @@ class KernelExplainer(Explainer):
         computes the output of the model for those samples. The output can be a vector
         (# samples) or a matrix (# samples x # model outputs).
 
-    data : numpy.array, pandas.DataFrame, polars.DataFrame, shap.common.DenseData or any scipy.sparse matrix
+    data : numpy.array or pandas.DataFrame or polars.DataFrame or shap.common.DenseData or any scipy.sparse matrix
         The background dataset to use for integrating out features. To determine the impact
         of a feature, that feature is set to "missing" and the change in the model output
         is observed. Since most models aren't designed to handle arbitrary missing data at test
@@ -72,8 +89,8 @@ class KernelExplainer(Explainer):
         and the feature names will be taken as the column names of the dataframe.
 
     keep_index : bool, optional
-        Pass DataFrames with their row index to the model. Requires an indexed
-        DataFrame, such as a pandas DataFrame, for both background and explained rows.
+        Pass the row index of pandas DataFrames to the model. Arrays are passed
+        without an index. Polars DataFrames do not support this option.
 
     link : "identity" or "logit"
         A generalized linear model link to connect the feature importance values to the model
@@ -220,6 +237,14 @@ class KernelExplainer(Explainer):
         order = [positions[name] for name in columns]
         return frame[:, order], np.argsort(order)
 
+    def _single_row_values(self, row: nw.DataFrame | nw.Series) -> tuple[npt.NDArray[Any], npt.NDArray[np.intp] | None]:
+        if isinstance(row, nw.Series):
+            return row.to_numpy().reshape(1, -1), None
+        if len(row) != 1:
+            raise DimensionError("Expected exactly one row. Use shap_values for multiple rows.")
+        frame, input_order = self._align_frame(row)
+        return frame.to_numpy(), input_order
+
     @nw.narwhalify(eager_only=True)
     def __call__(  # type: ignore[override]
         self,
@@ -262,7 +287,7 @@ class KernelExplainer(Explainer):
 
         Parameters
         ----------
-        X : numpy.array, pandas.DataFrame, polars.DataFrame or any scipy.sparse matrix
+        X : numpy.array or pandas.DataFrame or polars.DataFrame or any scipy.sparse matrix
             A matrix of samples (# samples x # features) on which to explain the model's output.
 
         nsamples : "auto" or int
@@ -312,11 +337,13 @@ class KernelExplainer(Explainer):
         """
         input_order = None
         # convert dataframes
-        index = get_data_index(X) if self.keep_index else None
+        index = None
         if isinstance(X, nw.Series):
             X = X.to_numpy()
         elif isinstance(X, nw.DataFrame):
             X, input_order = self._align_frame(X)
+            if self.keep_index:
+                index = get_data_index(X)
             column_name = X.columns
             X = X.to_numpy()
 
@@ -375,18 +402,13 @@ class KernelExplainer(Explainer):
         # convert incoming input to a standardized iml object
         input_order = None
         if isinstance(incoming_instance, (nw.Series, nw.DataFrame)):
-            index = get_data_index(incoming_instance) if self.keep_index else None
-            if isinstance(incoming_instance, nw.Series):
-                incoming_instance = incoming_instance.to_numpy().reshape(1, -1)
+            values, input_order = self._single_row_values(incoming_instance)
+            if self.keep_index and isinstance(incoming_instance, nw.DataFrame):
+                index = get_data_index(incoming_instance)
+                columns = self._background_columns or incoming_instance.columns
+                incoming_instance = convert_to_instance_with_index(values, columns, index.values, index.name)
             else:
-                if len(incoming_instance) != 1:
-                    raise DimensionError("explain expects exactly one row. Use shap_values for multiple rows.")
-                frame, input_order = self._align_frame(incoming_instance)
-                incoming_instance = frame.to_numpy()
-                if index is not None:
-                    incoming_instance = convert_to_instance_with_index(
-                        incoming_instance, frame.columns, index.values, index.name
-                    )
+                incoming_instance = values
         instance = convert_to_instance(incoming_instance)
         match_instance_to_data(instance, self.data)
 
@@ -408,7 +430,7 @@ class KernelExplainer(Explainer):
                     self.varyingFeatureGroups = self.varyingFeatureGroups.flatten()
 
         # find f(x)
-        if self.keep_index:
+        if self.keep_index and isinstance(instance, InstanceWithIndex):
             model_out = self.model.f(instance.convert_to_df())
         else:
             model_out = self.model.f(instance.x)
@@ -594,7 +616,14 @@ class KernelExplainer(Explainer):
         else:
             return 0 if i == j else 1
 
-    def varying_groups(self, x: npt.NDArray[Any] | scipy.sparse.spmatrix) -> npt.NDArray[np.intp]:
+    @_skip_narwhals_for_arrays
+    @nw.narwhalify(eager_only=True)
+    def varying_groups(
+        self, x: npt.NDArray[Any] | nw.DataFrame | nw.Series | scipy.sparse.spmatrix
+    ) -> npt.NDArray[np.intp]:
+        """Return the indices of background feature groups that differ from this row."""
+        if isinstance(x, (nw.DataFrame, nw.Series)):
+            x, _ = self._single_row_values(x)
         if not scipy.sparse.issparse(x):
             varying = np.zeros(self.data.groups_size)
             for i in range(self.data.groups_size):
@@ -670,15 +699,20 @@ class KernelExplainer(Explainer):
         self.lastMask = np.zeros(self.nsamples)
         self.nsamplesAdded = 0
         self.nsamplesRun = 0
-        if self.keep_index:
-            self.synth_data_index = np.tile(self.data.index_value, self.nsamples)  # type: ignore[union-attr]
+        if self.keep_index and isinstance(self.data, DenseDataWithIndex):
+            self.synth_data_index = np.tile(self.data.index_value, self.nsamples)
 
+    @_skip_narwhals_for_arrays
+    @nw.narwhalify(eager_only=True)
     def addsample(
         self,
-        x: npt.NDArray[Any] | scipy.sparse.spmatrix,
+        x: npt.NDArray[Any] | nw.DataFrame | nw.Series | scipy.sparse.spmatrix,
         m: npt.NDArray[Any],
         w: float,
     ) -> None:
+        """Add a masked row using the order of the varying background feature groups."""
+        if isinstance(x, (nw.DataFrame, nw.Series)):
+            x, _ = self._single_row_values(x)
         offset = self.nsamplesAdded * self.N
         if isinstance(self.varyingFeatureGroups, (list,)):
             for j in range(self.M):
@@ -707,13 +741,10 @@ class KernelExplainer(Explainer):
     def run(self) -> None:
         num_to_run = self.nsamplesAdded * self.N - self.nsamplesRun * self.N
         data = self.synth_data[self.nsamplesRun * self.N : self.nsamplesAdded * self.N, :]
-        if self.keep_index:
+        if self.keep_index and isinstance(self.data, DenseDataWithIndex):
             index = self.synth_data_index[self.nsamplesRun * self.N : self.nsamplesAdded * self.N]
             data = convert_to_instance_with_index(
-                data,
-                self.data.group_names,
-                index,
-                self.data.index_name,  # type: ignore[union-attr]
+                data, self.data.group_names, index, self.data.index_name
             ).convert_to_df()
             if self.keep_index_ordered:
                 data = data.sort_index()

@@ -198,6 +198,34 @@ def test_kernel_dataframe_mismatched_columns(input_columns):
         explainer.shap_values(pd.DataFrame(np.ones((1, len(input_columns))), columns=list(input_columns)))
 
 
+def test_kernel_keep_index_with_numpy_background():
+    rows = pd.DataFrame([[2.0, 0.0], [1.0, 3.0]], columns=["a", "b"], index=pd.Index([17, 41], name="sample"))
+    observed_indices: list[int] = []
+
+    def model(x):
+        if isinstance(x, pd.DataFrame):
+            observed_indices.extend(x.index)
+        return np.asarray(x) @ [1.0, 2.0]
+
+    explainer = shap.KernelExplainer(model, np.zeros((1, 2)), keep_index=True)
+    np.testing.assert_allclose(explainer.shap_values(rows), [[2.0, 0.0], [1.0, 6.0]])
+    np.testing.assert_allclose(explainer.shap_values(rows.to_numpy()), [[2.0, 0.0], [1.0, 6.0]])
+    assert observed_indices == [17, 41]
+
+
+def test_kernel_sampling_calls_addsample_override():
+    masks = []
+
+    class RecordingKernel(shap.KernelExplainer):
+        def addsample(self, x, m, w):
+            masks.append(tuple(m))
+            super().addsample(x=x, m=m, w=w)
+
+    explainer = RecordingKernel(lambda x: x.sum(axis=1), np.zeros((1, 2)))
+    np.testing.assert_allclose(explainer.shap_values(np.array([[1.0, 3.0]])), [[1.0, 3.0]])
+    assert set(masks) == {(0, 1), (1, 0)}
+
+
 def test_kernel_dataframe_integer_column_labels():
     background = pd.DataFrame([[0.0, 0.0]], columns=[10, 5])
     rows = pd.DataFrame([[3.0, 1.0]], columns=[5, 10])

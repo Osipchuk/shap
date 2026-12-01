@@ -225,7 +225,6 @@ def get_data_index(frame):
 def convert_to_data(val, keep_index=False):
     if isinstance(val, Data):
         return val
-    row_index = get_data_index(val) if keep_index else None
     if isinstance(val, np.ndarray):
         return DenseData(val, [str(i) for i in range(val.shape[1])])
     if isinstance(val, nw.Series):
@@ -235,7 +234,8 @@ def convert_to_data(val, keep_index=False):
     if isinstance(val, nw.DataFrame):
         names = val.columns
         data: DenseData
-        if row_index is not None:
+        if keep_index:
+            row_index = get_data_index(val)
             data = DenseDataWithIndex(val.to_numpy(), names, row_index.values, row_index.name)
         else:
             data = DenseData(val.to_numpy(), names)
