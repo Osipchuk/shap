@@ -1,5 +1,6 @@
 import copy
 
+import narwhals as nw
 import numpy as np
 import pandas as pd
 import scipy.sparse
@@ -154,8 +155,7 @@ def match_model_to_data(model, data):
 
 
 class Data:
-    def __init__(self):
-        pass
+    column_names: tuple[str, ...] | None = None
 
 
 class SparseData(Data):
@@ -214,18 +214,33 @@ class DenseDataWithIndex(DenseData):
         return df
 
 
+def get_data_index(frame):
+    index = nw.maybe_get_index(frame) if isinstance(frame, nw.DataFrame) else None
+    if index is None:
+        raise ValueError("keep_index=True requires a DataFrame with a row index.")
+    return index
+
+
+@nw.narwhalify(eager_only=True)
 def convert_to_data(val, keep_index=False):
     if isinstance(val, Data):
         return val
+    row_index = get_data_index(val) if keep_index else None
     if isinstance(val, np.ndarray):
         return DenseData(val, [str(i) for i in range(val.shape[1])])
-    if isinstance(val, pd.Series):
-        return DenseData(val.values.reshape((1, len(val))), list(val.index))
-    if isinstance(val, pd.DataFrame):
-        if keep_index:
-            return DenseDataWithIndex(val.values, list(val.columns), val.index.values, val.index.name)
+    if isinstance(val, nw.Series):
+        index = nw.maybe_get_index(val)
+        names = list(index) if index is not None else [str(i) for i in range(len(val))]
+        return DenseData(val.to_numpy().reshape(1, -1), names)
+    if isinstance(val, nw.DataFrame):
+        names = val.columns
+        data: DenseData
+        if row_index is not None:
+            data = DenseDataWithIndex(val.to_numpy(), names, row_index.values, row_index.name)
         else:
-            return DenseData(val.values, list(val.columns))
+            data = DenseData(val.to_numpy(), names)
+        data.column_names = tuple(names)
+        return data
     if scipy.sparse.issparse(val):
         if not scipy.sparse.isspmatrix_csr(val):
             val = val.tocsr()

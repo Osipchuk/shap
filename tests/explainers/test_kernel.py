@@ -198,13 +198,21 @@ def test_kernel_dataframe_mismatched_columns(input_columns):
         explainer.shap_values(pd.DataFrame(np.ones((1, len(input_columns))), columns=list(input_columns)))
 
 
+def test_kernel_dataframe_integer_column_labels():
+    background = pd.DataFrame([[0.0, 0.0]], columns=[10, 5])
+    rows = pd.DataFrame([[3.0, 1.0]], columns=[5, 10])
+    explanation = shap.KernelExplainer(lambda x: x[:, 0] + 2 * x[:, 1], background)(rows)
+    assert explanation.feature_names == [5, 10]
+    np.testing.assert_allclose(explanation.values, [[6.0, 1.0]])
+
+
 def test_kernel_dataframe_duplicate_background_columns():
     background = pd.DataFrame(np.ones((2, 3)), columns=list("aab"))
 
     def model(x):
         pytest.fail("Duplicate background columns must be rejected before calling the model")
 
-    with pytest.raises(ValueError, match="Background data must have unique column names"):
+    with pytest.raises(ValueError, match="unique column names"):
         shap.KernelExplainer(model, background)
 
 
@@ -217,7 +225,7 @@ def test_kernel_dataframe_duplicate_input_columns(dataframe_background, input_co
     explainer = shap.KernelExplainer(lambda x: x[:, 0], background)
     X = pd.DataFrame(np.ones((1, len(input_columns))), columns=list(input_columns))
 
-    with pytest.raises(ValueError, match="X must have unique column names"):
+    with pytest.raises(ValueError, match="unique column names"):
         explainer.shap_values(X)
 
 

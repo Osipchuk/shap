@@ -6,9 +6,9 @@ import time
 import warnings
 from typing import Any, Literal
 
+import narwhals as nw
 import numpy as np
 import numpy.typing as npt
-import pandas as pd
 import scipy.sparse
 import sklearn
 from packaging import version
@@ -30,6 +30,7 @@ from ..utils._legacy import (
     convert_to_instance_with_index,
     convert_to_link,
     convert_to_model,
+    get_data_index,
     match_instance_to_data,
     match_model_to_data,
 )
@@ -53,7 +54,7 @@ class KernelExplainer(Explainer):
         computes the output of the model for those samples. The output can be a vector
         (# samples) or a matrix (# samples x # model outputs).
 
-    data : numpy.array or pandas.DataFrame or shap.common.DenseData or any scipy.sparse matrix
+    data : numpy.array, pandas.DataFrame, polars.DataFrame, shap.common.DenseData or any scipy.sparse matrix
         The background dataset to use for integrating out features. To determine the impact
         of a feature, that feature is set to "missing" and the change in the model output
         is observed. Since most models aren't designed to handle arbitrary missing data at test
@@ -67,8 +68,12 @@ class KernelExplainer(Explainer):
 
     feature_names : list
         The names of the features in the background dataset. If the background dataset is
-        supplied as a pandas.DataFrame, then ``feature_names`` can be set to ``None`` (default),
+        supplied as a pandas or Polars DataFrame, then ``feature_names`` can be set to ``None`` (default),
         and the feature names will be taken as the column names of the dataframe.
+
+    keep_index : bool, optional
+        Pass DataFrames with their row index to the model. Requires an indexed
+        DataFrame, such as a pandas DataFrame, for both background and explained rows.
 
     link : "identity" or "logit"
         A generalized linear model link to connect the feature importance values to the model
@@ -114,6 +119,7 @@ class KernelExplainer(Explainer):
     lastMask: npt.NDArray[np.floating[Any]]
     synth_data_index: npt.NDArray[Any]
 
+    @nw.narwhalify(eager_only=True)
     def __init__(
         self,
         model: Any,
@@ -122,22 +128,17 @@ class KernelExplainer(Explainer):
         link: Literal["identity", "logit"] | Any = "identity",
         **kwargs: Any,
     ) -> None:
-        if feature_names is not None:
-            self.data_feature_names = feature_names
-        elif isinstance(data, pd.DataFrame):
-            self.data_feature_names = list(data.columns)
-
-        self._background_columns = None
-        if isinstance(data, pd.DataFrame):
-            if not data.columns.is_unique:
-                raise ValueError("Background data must have unique column names.")
-            self._background_columns = data.columns.copy()
         # convert incoming inputs to standardized iml objects
         self.link = convert_to_link(link)
         self.keep_index = kwargs.get("keep_index", False)
         self.keep_index_ordered = kwargs.get("keep_index_ordered", False)
         self.model = convert_to_model(model, keep_index=self.keep_index)
         self.data = convert_to_data(data, keep_index=self.keep_index)
+        self._background_columns = self.data.column_names
+        if feature_names is not None:
+            self.data_feature_names = feature_names
+        elif self._background_columns is not None:
+            self.data_feature_names = list(self._background_columns)
         model_null = match_model_to_data(self.model, self.data)
 
         # enforce our current input type limitations
@@ -166,8 +167,10 @@ class KernelExplainer(Explainer):
         self.nsamplesRun = 0
 
         # find E_x[f(x)]
-        if isinstance(model_null, (pd.DataFrame, pd.Series)):
-            model_null = np.squeeze(model_null.values)
+        if nw.dependencies.is_into_dataframe(model_null) or nw.dependencies.is_into_series(model_null):
+            model_null = np.asarray(model_null)
+            if model_null.ndim == 2 and model_null.shape[1] == 1:
+                model_null = model_null[:, 0]
         if safe_isinstance(model_null, "tensorflow.python.framework.ops.EagerTensor"):
             model_null = model_null.numpy()
         elif safe_isinstance(model_null, "tensorflow.python.framework.ops.SymbolicTensor"):
@@ -200,16 +203,34 @@ class KernelExplainer(Explainer):
                 tensor_as_np_array = sess.run(symbolic_tensor)
         return tensor_as_np_array
 
+    def _align_frame(self, frame: nw.DataFrame) -> tuple[nw.DataFrame, npt.NDArray[np.intp] | None]:
+        """Align features for the model and return the permutation back to input order."""
+        columns = self._background_columns
+        if columns is None or frame.columns == list(columns):
+            return frame, None
+
+        positions = {name: i for i, name in enumerate(frame.columns)}
+        background_names = set(columns)
+        if positions.keys() != background_names:
+            missing = [name for name in columns if name not in positions]
+            unexpected = [name for name in positions if name not in background_names]
+            raise ValueError(
+                f"X must have the same column names as the background data: missing={missing}, unexpected={unexpected}"
+            )
+        order = [positions[name] for name in columns]
+        return frame[:, order], np.argsort(order)
+
+    @nw.narwhalify(eager_only=True)
     def __call__(  # type: ignore[override]
         self,
-        X: npt.NDArray[Any] | pd.DataFrame | scipy.sparse.spmatrix,
+        X: npt.NDArray[Any] | nw.DataFrame | scipy.sparse.spmatrix,
         l1_reg: str | float | bool = "num_features(10)",
         silent: bool = False,
     ) -> Explanation:
         start_time = time.time()
 
-        if isinstance(X, pd.DataFrame):
-            feature_names = list(X.columns)
+        if isinstance(X, nw.DataFrame):
+            feature_names = X.columns
         else:
             feature_names = getattr(self, "data_feature_names", None)  # type: ignore[assignment]
 
@@ -226,21 +247,22 @@ class KernelExplainer(Explainer):
         return Explanation(
             v,
             base_values=ev_tiled,
-            data=X.to_numpy() if isinstance(X, pd.DataFrame) else X,
+            data=X.to_numpy() if isinstance(X, (nw.DataFrame, nw.Series)) else X,
             feature_names=feature_names,
             compute_time=time.time() - start_time,
         )
 
+    @nw.narwhalify(eager_only=True)
     def shap_values(
         self,
-        X: npt.NDArray[Any] | pd.DataFrame | pd.Series | scipy.sparse.spmatrix,
+        X: npt.NDArray[Any] | nw.DataFrame | nw.Series | scipy.sparse.spmatrix,
         **kwargs: Any,
     ) -> npt.NDArray[Any]:
         """Estimate the SHAP values for a set of samples.
 
         Parameters
         ----------
-        X : numpy.array or pandas.DataFrame or any scipy.sparse matrix
+        X : numpy.array, pandas.DataFrame, polars.DataFrame or any scipy.sparse matrix
             A matrix of samples (# samples x # features) on which to explain the model's output.
 
         nsamples : "auto" or int
@@ -288,33 +310,15 @@ class KernelExplainer(Explainer):
                 Return type for models with multiple outputs and one input changed from list to np.ndarray.
 
         """
-        # Align by background labels, then restore the input order in the result.
         input_order = None
-        columns = self._background_columns
-        if isinstance(X, pd.DataFrame) and not X.columns.is_unique:
-            raise ValueError(
-                "X must have unique column names. Please ensure that the input DataFrame has unique column names or use a numpy array."
-            )
-        if isinstance(X, pd.DataFrame) and columns is not None:
-            if set(X.columns) != set(columns):
-                missing = list(columns.difference(X.columns))
-                unexpected = list(X.columns.difference(columns))
-                raise ValueError(
-                    "X must have the same column names as the background data: "
-                    f"missing={missing}, unexpected={unexpected}"
-                )
-            input_order = columns.get_indexer(X.columns)
-            X = X.loc[:, columns]
-
         # convert dataframes
-        if isinstance(X, pd.Series):
-            X = X.values
-        elif isinstance(X, pd.DataFrame):
-            if self.keep_index:
-                index_value = X.index.values
-                index_name = X.index.name
-                column_name = list(X.columns)
-            X = X.values
+        index = get_data_index(X) if self.keep_index else None
+        if isinstance(X, nw.Series):
+            X = X.to_numpy()
+        elif isinstance(X, nw.DataFrame):
+            X, input_order = self._align_frame(X)
+            column_name = X.columns
+            X = X.to_numpy()
 
         x_type = str(type(X))
         arr_type = "'numpy.ndarray'>"
@@ -326,8 +330,6 @@ class KernelExplainer(Explainer):
         # single instance
         if len(X.shape) == 1:
             data = X.reshape((1, X.shape[0]))
-            if self.keep_index:
-                data = convert_to_instance_with_index(data, column_name, index_name, index_value)
             explanation = self.explain(data, **kwargs)
 
             # vector-output
@@ -341,8 +343,8 @@ class KernelExplainer(Explainer):
             explanations = []
             for i in tqdm(range(X.shape[0]), disable=kwargs.get("silent", False)):
                 data = X[i : i + 1, :]
-                if self.keep_index:
-                    data = convert_to_instance_with_index(data, column_name, index_value[i : i + 1], index_name)
+                if index is not None:
+                    data = convert_to_instance_with_index(data, column_name, index.values[i : i + 1], index.name)
                 explanations.append(self.explain(data, **kwargs))
                 if kwargs.get("gc_collect", False):
                     gc.collect()
@@ -368,8 +370,23 @@ class KernelExplainer(Explainer):
             emsg = "Instance must have 1 or 2 dimensions!"
             raise DimensionError(emsg)
 
+    @nw.narwhalify(eager_only=True)
     def explain(self, incoming_instance: Any, **kwargs: Any) -> npt.NDArray[Any]:
         # convert incoming input to a standardized iml object
+        input_order = None
+        if isinstance(incoming_instance, (nw.Series, nw.DataFrame)):
+            index = get_data_index(incoming_instance) if self.keep_index else None
+            if isinstance(incoming_instance, nw.Series):
+                incoming_instance = incoming_instance.to_numpy().reshape(1, -1)
+            else:
+                if len(incoming_instance) != 1:
+                    raise DimensionError("explain expects exactly one row. Use shap_values for multiple rows.")
+                frame, input_order = self._align_frame(incoming_instance)
+                incoming_instance = frame.to_numpy()
+                if index is not None:
+                    incoming_instance = convert_to_instance_with_index(
+                        incoming_instance, frame.columns, index.values, index.name
+                    )
         instance = convert_to_instance(incoming_instance)
         match_instance_to_data(instance, self.data)
 
@@ -395,8 +412,8 @@ class KernelExplainer(Explainer):
             model_out = self.model.f(instance.convert_to_df())
         else:
             model_out = self.model.f(instance.x)
-        if isinstance(model_out, (pd.DataFrame, pd.Series)):
-            model_out = model_out.values
+        if nw.dependencies.is_into_dataframe(model_out) or nw.dependencies.is_into_series(model_out):
+            model_out = np.asarray(model_out)
         elif safe_isinstance(model_out, "tensorflow.python.framework.ops.SymbolicTensor"):
             model_out = self._convert_symbolic_tensor(model_out)
         self.fx = model_out[0]
@@ -561,7 +578,7 @@ class KernelExplainer(Explainer):
             phi = np.squeeze(phi, axis=1)
             phi_var = np.squeeze(phi_var, axis=1)
 
-        return phi
+        return phi[input_order] if input_order is not None else phi
 
     @staticmethod
     def not_equal(i: Any, j: Any) -> int:
@@ -692,14 +709,17 @@ class KernelExplainer(Explainer):
         data = self.synth_data[self.nsamplesRun * self.N : self.nsamplesAdded * self.N, :]
         if self.keep_index:
             index = self.synth_data_index[self.nsamplesRun * self.N : self.nsamplesAdded * self.N]
-            index = pd.DataFrame(index, columns=[self.data.index_name])  # type: ignore[union-attr]
-            data = pd.DataFrame(data, columns=self.data.group_names)
-            data = pd.concat([index, data], axis=1).set_index(self.data.index_name)  # type: ignore[union-attr]
+            data = convert_to_instance_with_index(
+                data,
+                self.data.group_names,
+                index,
+                self.data.index_name,  # type: ignore[union-attr]
+            ).convert_to_df()
             if self.keep_index_ordered:
                 data = data.sort_index()
         modelOut = self.model.f(data)
-        if isinstance(modelOut, (pd.DataFrame, pd.Series)):
-            modelOut = modelOut.values
+        if nw.dependencies.is_into_dataframe(modelOut) or nw.dependencies.is_into_series(modelOut):
+            modelOut = np.asarray(modelOut)
         elif safe_isinstance(modelOut, "tensorflow.python.framework.ops.SymbolicTensor"):
             modelOut = self._convert_symbolic_tensor(modelOut)
 

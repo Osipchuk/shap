@@ -20,6 +20,7 @@ dependencies = [
   'numpy>=2',
   'scipy',
   'scikit-learn',
+  'narwhals>=2.23.0',
   'pandas',
   'tqdm>=4.27.0',
   'packaging>20.9',
